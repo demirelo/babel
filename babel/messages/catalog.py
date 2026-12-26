@@ -73,6 +73,19 @@ def get_close_matches(word, possibilities, n=3, cutoff=0.6):
 _bit_count = getattr(int, 'bit_count', lambda value: bin(value).count('1'))
 
 
+def _lcs_length(positions: dict[str, int], candidate: str) -> int:
+    """Length of a longest common subsequence, using the Allison–Dix bitset algorithm.
+
+    Each set bit marks a column where the LCS row increases by one.
+    Subtraction selects the first possible increase in each interval.
+    """
+    row = 0
+    for char in candidate:
+        union = row | positions.get(char, 0)
+        row = union & ~(union - ((row << 1) | 1))
+    return _bit_count(row)
+
+
 class _FuzzyMatcher:
     """Find the best fuzzy match against one immutable set of message IDs."""
 
@@ -135,13 +148,28 @@ class _FuzzyMatcher:
 
         matcher = SequenceMatcher(autojunk=False)
         matcher.set_seq2(word)
+        positions: dict[str, int] = {}
+        use_lcs = False
         best_score = 0.6
         best_match = None
         for upper_bound, candidate in ranked:
             if upper_bound < best_score:
                 break
+            if use_lcs:
+                if not positions:
+                    for i, char in enumerate(word):
+                        positions[char] = positions.get(char, 0) | (1 << i)
+                # SequenceMatcher's ordered blocks form a common subsequence.
+                # A tie can still win on lexicographic order.
+                maximum = _lcs_length(positions, candidate)
+                if 2.0 * maximum / (length + len(candidate)) < best_score:
+                    continue
             matcher.set_seq1(candidate)
             score = matcher.ratio()
+            # Only build masks if another candidate needs scoring after a miss.
+            # Cap the query length to bound the space for per-character bitsets.
+            if score < best_score:
+                use_lcs = length <= 2048
             if score > best_score or (
                 score == best_score and (best_match is None or candidate > best_match)
             ):

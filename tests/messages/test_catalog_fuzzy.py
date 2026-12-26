@@ -1,11 +1,13 @@
 import datetime
 import itertools
 import random
+from difflib import SequenceMatcher
 from io import BytesIO
+from unittest.mock import patch
 
 import pytest
 
-from babel.messages.catalog import Catalog, _FuzzyMatcher, get_close_matches
+from babel.messages.catalog import Catalog, _FuzzyMatcher, _lcs_length, get_close_matches
 from babel.messages.pofile import write_po
 
 
@@ -153,3 +155,57 @@ def test_catalog_update_subclass_fuzzy_key():
     catalog.update(template)
     assert catalog['new message'].string == 'translation'
     assert calls == ['old message', 'new message']
+
+
+@pytest.mark.parametrize(
+    ('possibilities', 'expected'),
+    [
+        (['edcba', 'abcxy'], ['abcxy']),  # Equality at the initial cutoff.
+        (['edcba', 'abced', 'zbcde'], ['zbcde']),  # Equality at a raised cutoff.
+        (['edcba', 'edabc', 'zbcde'], ['zbcde']),
+        (['edcba', 'dcbae'], []),
+    ],
+)
+def test_fuzzy_subsequence_bound(possibilities, expected):
+    # The first anagram has a perfect count bound but an imperfect score.
+    assert get_close_matches('abcde', possibilities, 1) == expected
+    assert _FuzzyMatcher(possibilities).get_close_matches('abcde') == expected
+
+
+@pytest.mark.parametrize('size', [2048, 2049])
+def test_fuzzy_subsequence_long_query(size):
+    word = ''.join(map(chr, range(0x4000, 0x4000 + size)))
+    possibilities = [word[::-1], word[1:] + '!']
+    matcher = _FuzzyMatcher(possibilities)
+    with patch('babel.messages.catalog._lcs_length', wraps=_lcs_length) as lcs:
+        assert matcher.get_close_matches(word) == [possibilities[1]]
+    assert lcs.call_count == (1 if size == 2048 else 0)
+
+
+@pytest.mark.parametrize(
+    ('word', 'first', 'rejected', 'winner'),
+    [
+        ('abcde', 'edcba', 'dcbae', 'abcxy'),
+        ('aabbc', 'cbbaa', 'bcbaa', 'aabxy'),
+    ],
+)
+def test_fuzzy_subsequence_skips_impossible_matches(monkeypatch, word, first, rejected, winner):
+    calls = []
+    original = SequenceMatcher.ratio
+
+    def count_calls(matcher):
+        calls.append(matcher.a)
+        return original(matcher)
+
+    monkeypatch.setattr(SequenceMatcher, 'ratio', count_calls)
+    matcher = _FuzzyMatcher([first, rejected, winner])
+    assert matcher.get_close_matches(word) == [winner]
+    assert calls == [first, winner]
+
+
+def test_lcs_repeated_characters():
+    # Positions in 'ababa'. SequenceMatcher need not find a longest subsequence.
+    positions = {'a': 0b10101, 'b': 0b01010}
+    assert _lcs_length(positions, 'babaab') == 4
+    assert _lcs_length(positions, 'ababa!') == 5
+    assert _lcs_length(positions, 'cccc') == 0
